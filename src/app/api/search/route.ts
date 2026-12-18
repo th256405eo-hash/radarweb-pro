@@ -3,18 +3,21 @@ import {
   buildAddress,
   buildOverpassQuery,
   classifyLead,
+  distanceMeters,
   getCategoryLabel,
   normalizePhoneForWhatsApp,
 } from "@/lib/osm-mapping";
 import type { Lead, SearchResponse } from "@/types/lead";
 
+export const maxDuration = 60;
+
 const USER_AGENT =
-  "RadarWebPro/1.0 (+https://radarweb-pro.vercel.app; prospeccao-local-osm)";
+  "RadarWebPro/1.0 (+https://radarweb-pro-five.vercel.app; prospeccao-local-osm)";
 
 const OVERPASS_ENDPOINTS = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
-  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
 ];
 
 interface NominatimResult {
@@ -125,47 +128,66 @@ async function reverseGeocode(lat: number, lon: number): Promise<string> {
   }
 }
 
-async function queryOverpass(overpassQL: string): Promise<OverpassResponse> {
-  let lastError: Error | null = null;
+async function fetchFromOverpassEndpoint(
+  endpoint: string,
+  overpassQL: string,
+  signal: AbortSignal
+): Promise<OverpassResponse> {
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      "User-Agent": USER_AGENT,
+      Accept: "application/json",
+    },
+    body: `data=${encodeURIComponent(overpassQL)}`,
+    signal,
+    cache: "no-store",
+  });
 
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 22000);
-
-    try {
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-          "User-Agent": USER_AGENT,
-          Accept: "application/json",
-        },
-        body: `data=${encodeURIComponent(overpassQL)}`,
-        signal: controller.signal,
-        cache: "no-store",
-      });
-
-      clearTimeout(timeout);
-
-      if (!response.ok) {
-        lastError = new Error(`Overpass (${endpoint}) retornou status ${response.status}`);
-        continue;
-      }
-
-      const contentType = response.headers.get("content-type") || "";
-      if (!contentType.includes("json")) {
-        lastError = new Error(`Overpass (${endpoint}) retornou resposta não-JSON`);
-        continue;
-      }
-
-      return (await response.json()) as OverpassResponse;
-    } catch (error) {
-      clearTimeout(timeout);
-      lastError = error instanceof Error ? error : new Error("Falha ao consultar Overpass API");
-    }
+  if (!response.ok) {
+    throw new Error(`Overpass (${endpoint}) retornou status ${response.status}`);
   }
 
-  throw lastError ?? new Error("Não foi possível consultar a Overpass API no momento.");
+  const contentType = response.headers.get("content-type") || "";
+  if (!contentType.includes("json")) {
+    throw new Error(`Overpass (${endpoint}) retornou resposta não-JSON`);
+  }
+
+  return (await response.json()) as OverpassResponse;
+}
+
+async function queryOverpass(overpassQL: string): Promise<OverpassResponse> {
+  const controllers = OVERPASS_ENDPOINTS.map(() => new AbortController());
+  const timeout = setTimeout(() => {
+    for (const c of controllers) c.abort();
+  }, 18000);
+
+  try {
+    const winner = await Promise.any(
+      OVERPASS_ENDPOINTS.map((endpoint, idx) =>
+        fetchFromOverpassEndpoint(endpoint, overpassQL, controllers[idx].signal).then((data) => {
+          // Abort slower mirrors once the fastest succeeds
+          controllers.forEach((c, i) => {
+            if (i !== idx) c.abort();
+          });
+          return data;
+        })
+      )
+    );
+    clearTimeout(timeout);
+    return winner;
+  } catch (error) {
+    clearTimeout(timeout);
+    if (error instanceof AggregateError) {
+      const firstErr = error.errors[0];
+      const msg = firstErr instanceof Error ? firstErr.message : "Tempo esgotado nos servidores Overpass";
+      throw new Error(msg);
+    }
+    throw error instanceof Error
+      ? error
+      : new Error("Os servidores públicos do OpenStreetMap demoraram para responder.");
+  }
 }
 
 export async function GET(request: NextRequest) {
@@ -219,6 +241,25 @@ export async function GET(request: NextRequest) {
       const elLat = el.lat ?? el.center?.lat;
       const elLon = el.lon ?? el.center?.lon;
       if (typeof elLat !== "number" || typeof elLon !== "number") {
+        continue;
+      }
+
+      // Ensure establishment is within the requested circular radius
+      if (distanceMeters(lat, lon, elLat, elLon) > radius) {
+        continue;
+      }
+
+      // Keep only commercial/service establishments (ignore streets, bus stops, residential buildings, etc.)
+      const hasCommercialTag = Boolean(
+        el.tags.shop ||
+          el.tags.amenity ||
+          el.tags.office ||
+          el.tags.craft ||
+          el.tags.healthcare ||
+          el.tags.leisure ||
+          el.tags.tourism
+      );
+      if (!hasCommercialTag) {
         continue;
       }
 

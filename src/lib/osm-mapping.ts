@@ -186,27 +186,47 @@ function escapeOverpassRegex(input: string): string {
   return input.replace(/[\\^$.*+?()[\]{}|"]/g, "\\$&");
 }
 
+export function computeBoundingBox(lat: number, lon: number, radiusMeters: number) {
+  const clampedRadius = Math.max(500, Math.min(50000, Math.round(radiusMeters)));
+  const latDelta = clampedRadius / 111320;
+  const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+  const lonDelta = clampedRadius / (111320 * cosLat);
+
+  return {
+    south: Number((lat - latDelta).toFixed(6)),
+    west: Number((lon - lonDelta).toFixed(6)),
+    north: Number((lat + latDelta).toFixed(6)),
+    east: Number((lon + lonDelta).toFixed(6)),
+  };
+}
+
+export function distanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
 export function buildOverpassQuery(query: string, lat: number, lon: number, radius: number): string {
   const normalized = normalizeText(query);
-  const clampedRadius = Math.max(500, Math.min(50000, Math.round(radius)));
-  const around = `(around:${clampedRadius},${lat.toFixed(6)},${lon.toFixed(6)})`;
+  const { south, west, north, east } = computeBoundingBox(lat, lon, radius);
+  const bboxHeader = `[out:json][timeout:15][bbox:${south},${west},${north},${east}];`;
 
-  // If user leaves query empty, search broad commercial establishments
+  // If user leaves query empty, search broad commercial establishments using fast spatial bbox index
   if (!normalized) {
-    return `[out:json][timeout:25];
+    return `${bboxHeader}
 (
-  node["name"]["shop"]${around};
-  way["name"]["shop"]${around};
-  node["name"]["amenity"~"restaurant|cafe|bar|fast_food|clinic|doctors|dentist|pharmacy|veterinary"]${around};
-  way["name"]["amenity"~"restaurant|cafe|bar|fast_food|clinic|doctors|dentist|pharmacy|veterinary"]${around};
-  node["name"]["office"]${around};
-  way["name"]["office"]${around};
-  node["name"]["craft"]${around};
-  way["name"]["craft"]${around};
-  node["name"]["healthcare"]${around};
-  way["name"]["healthcare"]${around};
+  nw["name"]["shop"];
+  nw["name"]["amenity"~"restaurant|cafe|bar|fast_food|clinic|doctors|dentist|pharmacy|veterinary"];
+  nw["name"]["office"];
+  nw["name"]["craft"];
+  nw["name"]["healthcare"];
 );
-out center tags 150;`;
+out center tags 200;`;
   }
 
   const matchedRule = NICHE_RULES.find((rule) =>
@@ -217,38 +237,27 @@ out center tags 150;`;
 
   if (matchedRule) {
     for (const tf of matchedRule.tagFilters) {
-      lines.push(`  node["name"]["${tf.key}"~"${tf.regex}",i]${around};`);
-      lines.push(`  way["name"]["${tf.key}"~"${tf.regex}",i]${around};`);
+      lines.push(`  nw["name"]["${tf.key}"~"${tf.regex}",i];`);
     }
-    lines.push(`  node["name"~"${matchedRule.nameRegex}",i]["shop"]${around};`);
-    lines.push(`  way["name"~"${matchedRule.nameRegex}",i]["shop"]${around};`);
-    lines.push(`  node["name"~"${matchedRule.nameRegex}",i]["amenity"]${around};`);
-    lines.push(`  way["name"~"${matchedRule.nameRegex}",i]["amenity"]${around};`);
-    lines.push(`  node["name"~"${matchedRule.nameRegex}",i]["office"]${around};`);
-    lines.push(`  way["name"~"${matchedRule.nameRegex}",i]["office"]${around};`);
-    lines.push(`  node["name"~"${matchedRule.nameRegex}",i]["craft"]${around};`);
-    lines.push(`  way["name"~"${matchedRule.nameRegex}",i]["craft"]${around};`);
-    lines.push(`  node["name"~"${matchedRule.nameRegex}",i]["healthcare"]${around};`);
-    lines.push(`  way["name"~"${matchedRule.nameRegex}",i]["healthcare"]${around};`);
+    lines.push(`  nw["name"~"${matchedRule.nameRegex}",i];`);
   } else {
     const safeRaw = escapeOverpassRegex(query.trim());
     const safeNorm = escapeOverpassRegex(normalized);
     const namePattern = safeRaw.toLowerCase() === safeNorm ? safeRaw : `${safeRaw}|${safeNorm}`;
 
-    const commercialKeys = ["shop", "amenity", "office", "craft", "healthcare"];
-    for (const key of commercialKeys) {
-      lines.push(`  node["name"~"${namePattern}",i]["${key}"]${around};`);
-      lines.push(`  way["name"~"${namePattern}",i]["${key}"]${around};`);
-      lines.push(`  node["name"]["${key}"~"${namePattern}",i]${around};`);
-      lines.push(`  way["name"]["${key}"~"${namePattern}",i]${around};`);
-    }
+    lines.push(`  nw["name"~"${namePattern}",i];`);
+    lines.push(`  nw["name"]["shop"~"${namePattern}",i];`);
+    lines.push(`  nw["name"]["amenity"~"${namePattern}",i];`);
+    lines.push(`  nw["name"]["office"~"${namePattern}",i];`);
+    lines.push(`  nw["name"]["craft"~"${namePattern}",i];`);
+    lines.push(`  nw["name"]["healthcare"~"${namePattern}",i];`);
   }
 
-  return `[out:json][timeout:25];
+  return `${bboxHeader}
 (
 ${lines.join("\n")}
 );
-out center tags 150;`;
+out center tags 200;`;
 }
 
 export function getCategoryLabel(tags: Record<string, string>): { label: string; raw: string } {
